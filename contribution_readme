@@ -1,0 +1,132 @@
+# Contribution 1: bug: New setting alias `schema` for built-in `default_target_schema`
+
+**Student:** Clayton
+**Issue:** https://github.com/meltano/sdk/issues/2766
+**Status:** Awaiting review
+
+---
+
+## Why I Chose This Issue
+
+I chose issue #2766 because it aligns with my background in SQL and Python: it's a target-side bug about how SQL targets (e.g. the MeltanoLabs variant of target-snowflake) resolve the destination schema for incoming records. It's labeled "Good First Issue" and "Accepting Pull Requests," so it was open and well-suited to a first-time contributor, with a clearly defined problem and success criteria. The bug also matters in practice: when a user sets a `schema` config value but not `default_target_schema`, the SDK silently derives a schema from the stream ID instead, which can fail outright if the connecting role lacks privileges on that derived schema.
+
+---
+
+## Reproduction Process
+
+### Steps to Reproduce
+
+1. Set up a SQL-based Singer SDK target (e.g., the MeltanoLabs `target-snowflake`, or any target built on `singer_sdk.sinks.sql.SQLSink`).
+2. In the target's config, set a `schema` value (e.g. `"schema": "TARGET_SCHEMA"`) but do **not** set `default_target_schema`.
+3. Send the target a `RECORD` message for a stream whose ID includes a schema-like prefix, for example:
+   ```json
+   {"type": "RECORD", "stream": "TAP_SCHEMA-users", "record": {"id": 0, "name": "Chris"}}
+   ```
+4. Run the target against this input (via the CLI, e.g. `target-snowflake < input.jsonl`, or through a Meltano pipeline).
+5. Observe the resulting schema name: instead of using the configured `TARGET_SCHEMA`, the target derives `tap_schema` from the stream ID (the `SQLSink.schema_name` property only checks `default_target_schema` before falling back to stream-derived logic).
+6. If the connecting account/role has no privileges on `tap_schema`, table or file-format creation fails with a permissions error — reproducing the reported bug.
+
+For a faster, database-free reproduction: instantiate a `SQLSink` subclass directly with `config={"schema": "TARGET_SCHEMA"}` and `stream_name="TAP_SCHEMA-users"`, then read `.schema_name`. Prior to the fix, this returns `"tap_schema"` instead of the expected `"TARGET_SCHEMA"`.
+
+### Reproduction Evidence
+
+- **Branch in fork:** https://github.com/Rasaec5/Meltano_sdk/tree/main
+- **Findings:** Confirmed that `SQLSink.schema_name` (in `singer_sdk/sql/sink.py`) checks `default_target_schema`, then falls straight to stream-derived logic, never reading the target's `schema` setting. This matches the behavior described in the issue.
+
+---
+
+## Implementation Plan
+
+Implementation Plan
+
+Using the UMPIRE framework (adapted):
+
+Understand: SQL targets built on the SDK (e.g. the MeltanoLabs target-snowflake) resolve the destination schema for a record in SQLSink.schema_name. Today that property only checks default_target_schema; if it's unset, the schema is derived from the stream ID instead (e.g. TAP_SCHEMA-users → tap_schema), even when the target has its own schema setting configured. This silently ignores user intent and can fail if the connecting role has no privileges on the derived schema. The fix should make schema a recognized fallback for default_target_schema, without changing behavior for anyone who already relies on default_target_schema or stream-derived resolution.
+
+Match: SQLSink already has a default_target_schema cached property that reads a config key and returns it verbatim (no name-conforming). That's the direct pattern to copy: a new schema_config cached property, built the same way, reading the schema key instead. schema_name already branches on default_target_schema truthiness before falling through to the stream-derived logic, so the new schema_config check slots into that same if/elif chain as one more branch, rather than requiring a new resolution mechanism.
+
+Plan: Step-by-step:
+
+1. Add a schema_config cached property to SQLSink in singer_sdk/sql/sink.py, modeled on default_target_schema, that reads self.config.get("schema") and returns it verbatim.
+2. Update SQLSink.schema_name to check, in order: default_target_schema → schema_config → stream-derived (<schema>-<table> split) → None.
+3. Do not touch table_name or the database-name resolution — only schema_name's branching changes.
+4. Add parametrized unit tests covering the full resolution matrix: only schema; only default_target_schema; both set (latter wins); neither set with a 2/3-part stream (stream-derived); neither set with a 1/4-part stream (None); empty-string schema/default_target_schema treated as unset.
+5. Update docstrings on the touched properties to Google-style, per the project's docstring convention.
+6. Add a changelog entry describing the new schema fallback.
+
+Implement: https://github.com/Rasaec5/Meltano_sdk/tree/main (branch); draft PR: https://github.com/meltano/sdk/pull/3689
+
+Review: Self-review checklist against CONTRIBUTING.md (docs/CONTRIBUTING.md in the project root):
+
+Run pre-commit run --all (Ruff, Black, flake8, mypy; 88-char line length) before pushing.
+Run nox -s tests and nox -s typing locally — both are required checks.
+Confirm all touched public methods/properties have Google-style docstrings with argument and return descriptions, since public modules are checked for this in CI.
+Confirm the PR title follows the repo's semantic PR convention, <type>(<scope>): <desc> — for this change, fix(targets): honor 'schema' setting as alias for default_target_schema, scope targets since this only touches the target/sink SDK.
+Check whether contributor-only notes (like this README) belong in the PR diff at all, versus living outside the shipped changeset.
+
+Evaluate: Automated tests are the primary verification, per the contribution guidelines' emphasis on nox -s tests:
+
+Unit tests in tests/sql/test_sink.py (and a dedicated tests/sql/test_schema_alias.py) exercise schema_name / schema_config against the full resolution matrix from the Plan step above, using a dummy SQL connector/sink/target so no live database or credentials are required.
+nox -s tests and nox -s typing must both pass, matching what CI runs.
+As a manual sanity check, the SDK-only repro (instantiate a SQLSink subclass with config={"schema": "TARGET_SCHEMA"} and stream_name="TAP_SCHEMA-users", then read .schema_name) confirms the fix resolves to "TARGET_SCHEMA" instead of the old "tap_schema"
+
+---
+
+## Testing Strategy
+
+The schema-resolution logic is pure and deterministic, so it's tested without a live database:
+
+- **Unit tests** instantiate a dummy SQL connector/sink/target (SQLite URL, no real connection) and assert on `schema_name`, `schema_config`, and `table_name`.
+- **Resolution-order matrix:** `schema` overrides the stream-derived schema for 1-, 2-, and 3-part stream names; `default_target_schema` takes precedence when both are set; only `default_target_schema` set (unchanged behavior); neither set (stream-derived fallback, including `None` for 1- and 4-part stream names).
+- **Edge cases:** empty-string `schema` is falsy and falls through; `schema` is returned verbatim (not name-conformed); the `schema` setting doesn't affect table-name derivation.
+- **Regression safety:** existing `tests/sql/test_sink.py` cases for `default_target_schema` and stream-derived names still pass.
+
+How to run:
+
+```
+python -m pytest tests/sql/test_schema_alias.py tests/sql/test_sink.py -v
+nox -s tests
+nox -t typing
+```
+
+Result: `tests/sql/test_sink.py` → 13 passed; `tests/sql/test_schema_alias.py` → 13 passed.
+
+---
+
+## Implementation Notes
+
+SDK-based SQL targets choose their destination schema in `SQLSink.schema_name` (`singer_sdk/sql/sink.py`). Previously the order was: use `default_target_schema` if set, otherwise derive the schema from the incoming stream ID when it looks like `<schema>-<table>`, otherwise return `None`. This meant a target's own `schema` setting was silently ignored whenever `default_target_schema` was unset.
+
+Work completed:
+
+- Added a `schema_config` cached property on `SQLSink` that reads the `schema` setting (mirroring the existing `default_target_schema` property) and returns it verbatim.
+- Updated `SQLSink.schema_name` to fall back to `schema_config` between the `default_target_schema` check and the stream-derived logic. New resolution order: `default_target_schema` → `schema` → stream-derived → `None`.
+- Kept `default_target_schema` first so existing behavior is unchanged (non-breaking).
+- Added unit tests covering the new behavior in both `tests/sql/test_sink.py` and a new `tests/sql/test_schema_alias.py`.
+
+### Code Changes
+
+- **Branch:** https://github.com/Rasaec5/Meltano_sdk/tree/main
+- **Diff range reviewed:** https://github.com/meltano/sdk/pull/3689/changes/530f642b9a44e5b3077d0293ebcb35d864cc87fe..dda5ed21b0c80793bd2f349bbaf5b6374637bc7d
+- **Files modified:**
+  - `singer_sdk/sql/sink.py` — add `schema_config`; update `schema_name`.
+  - `tests/sql/test_sink.py` — add `test_schema_name_schema_setting` parametrized cases.
+  - `tests/sql/test_schema_alias.py` — new dedicated test module for the alias behavior.
+- **Approach decisions:** `default_target_schema` keeps precedence over `schema` to avoid any breaking change; `schema` is read directly from config rather than registered as a formal built-in setting, to avoid colliding with targets that already define their own `schema` setting (flagged as an open question for reviewers).
+
+---
+
+## Pull Request
+
+**PR Link:** https://github.com/meltano/sdk/pull/3689
+
+**PR Description (summary of contribution):** Adds support for the `schema` config setting as a fallback alias for `default_target_schema` in `SQLSink.schema_name`. When a SQL target sets `schema` but not `default_target_schema`, the SDK now uses the configured `schema` instead of deriving one from the incoming stream ID (e.g. `TAP_SCHEMA-users` → `tap_schema`), which previously could fail when the connecting role lacked privileges on the derived schema. The change is non-breaking: `default_target_schema` still takes precedence when set, and behavior is unchanged when neither setting is present.
+
+**Maintainer Feedback:**
+
+- Sourcery-ai (automated review bot) flagged two items: (1) the `Contribution_README.md` file is contributor documentation rather than project code, and should likely be removed from the PR or relocated; (2) the `schema` alias behavior is tested in both `tests/sql/test_sink.py` and the new `tests/sql/test_schema_alias.py`, and should probably be consolidated into one suite. It also suggested adding a test case for an empty-string `default_target_schema` to confirm `schema` still wins, and a minor typo fix ("Builtin" → "Built-in").
+- Human review from code owner `edgarrmondragon` has been requested but is still pending.
+
+**Next steps:** Address the Sourcery feedback (empty-string `default_target_schema` test case, typo fix, and decide whether to consolidate the two test modules or remove/relocate `Contribution_README.md`), then await `edgarrmondragon`'s review.
+
+**Status:** Awaiting review
